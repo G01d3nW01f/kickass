@@ -248,8 +248,14 @@ async fn scan_template(
                     let _ = output::write_finding(&finding, &args.output, true);
                 } else if !args.silent {
                     let line = format!(
-                        "[Status: {}, Size: {}, Words: {}, Lines: {}, Duration: {}ms]",
-                        status, metrics.size, metrics.words, metrics.lines, elapsed,
+                        "{:<3} {:>8} {:>6} {:>6} {:>8}  {}  [{}]",
+                        status,
+                        metrics.size,
+                        metrics.words,
+                        metrics.lines,
+                        format!("{elapsed}ms"),
+                        url,
+                        input,
                     );
 
                     if args.color {
@@ -257,20 +263,6 @@ async fn scan_template(
                     } else {
                         println!("{line}");
                     }
-
-                    println!("  URL     : {url}");
-                    println!("  Payload : {payload}");
-                    println!("  Input   : {input}");
-
-                    if !headers.is_empty() {
-                        println!("  Headers :");
-
-                        for header in &headers {
-                            println!("    {header}");
-                        }
-                    }
-
-                    println!();
 
                     if let Some(path) = &args.output {
                         let _ = output::append_finding(&finding, path);
@@ -362,6 +354,15 @@ pub async fn run(args: Args) -> Result<()> {
     let found = Arc::new(AtomicUsize::new(0));
 
     let start = Instant::now();
+
+    if !args.silent && !args.json {
+        println!(
+            "{:<6} {:>6} {:>6} {:>6} {:>8}  {:<32} {}",
+            "STATUS", "SIZE", "WORDS", "LINES", "TIME", "URL", "INPUT"
+        );
+
+        println!("{}", "-".repeat(110));
+    }
 
     // BFS形式の再帰ジョブキュー
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
