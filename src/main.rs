@@ -3,7 +3,6 @@ mod utilities;
 use anyhow::Result;
 use clap::{CommandFactory, Parser};
 use std::ffi::OsString;
-use std::fmt::Display;
 use utilities::{definition::Args, fuzz::run};
 
 fn print_banner() {
@@ -40,114 +39,182 @@ fn normalize_args() -> Vec<OsString> {
         .collect()
 }
 
-fn print_optional<T: Display>(label: &str, value: &Option<T>) {
-    if let Some(value) = value {
-        println!("  {:<18} {}", label, value);
-    }
-}
-
-fn print_list(label: &str, values: &[String]) {
-    if !values.is_empty() {
-        println!("  {}:", label);
-
-        for value in values {
-            println!("    {}", value);
-        }
-    }
-}
-
 fn print_config(args: &Args) {
-    println!(":: Configuration");
+    if args.silent || args.json {
+        return;
+    }
+
+    println!("________________________________________________\n");
 
     // Target
-    println!("\n:: Target");
-    print_optional("URL", &args.url);
-    println!("  {:<18} {}", "Method", args.method);
+    println!(" [+] Method           : {}", args.method);
 
-    // Input
-    println!("\n:: Input");
-    print_list("Wordlists", &args.wordlists);
-    print_optional("Extensions", &args.extensions);
-    println!("  {:<18} {}", "Input Number", args.input_num);
+    if let Some(url) = &args.url {
+        println!(" [+] URL              : {url}");
+    }
 
-    print_optional("Input Command", &args.input_cmd);
-    print_optional("Input Shell", &args.input_shell);
+    // Wordlists
+    for wordlist in &args.wordlists {
+        let (path, keyword) = match wordlist.rsplit_once(':') {
+            Some((path, keyword))
+                if !path.is_empty() && !keyword.is_empty() && !path.contains("://") =>
+            {
+                (path, keyword)
+            }
+            _ => (wordlist.as_str(), "FUZZ"),
+        };
+
+        println!(" [+] Wordlist         : {keyword}: {path}");
+    }
+
+    // Extensions
+    if let Some(extensions) = &args.extensions {
+        println!(" [+] Extensions       : {extensions}");
+    }
+
+    // Headers
+    for header in &args.headers {
+        println!(" [+] Header           : {header}");
+    }
+
+    if let Some(cookie) = &args.cookie {
+        println!(" [+] Cookie           : {cookie}");
+    }
+
+    if let Some(data) = &args.data {
+        println!(" [+] Data             : {data}");
+    }
 
     // HTTP settings
-    println!("\n:: HTTP Settings");
-    print_list("Headers", &args.headers);
-    print_optional("Cookie", &args.cookie);
-    print_optional("Data", &args.data);
-    print_optional("Proxy", &args.proxy);
-    print_optional("Timeout", &args.timeout);
-    print_optional("Rate", &args.rate);
+    println!(" [+] Follow redirects : {}", args.redirects);
 
-    println!("  {:<18} {}", "HTTP/2", args.http2);
-    println!("  {:<18} {}", "Follow Redirects", args.redirects);
-    println!("  {:<18} {}", "Ignore Body", args.ignore_body);
-    println!("  {:<18} {}", "Raw Request", args.raw);
+    if let Some(proxy) = &args.proxy {
+        println!(" [+] Proxy            : {proxy}");
+    }
+
+    println!(" [+] HTTP/2           : {}", args.http2);
+    println!(" [+] Ignore body      : {}", args.ignore_body);
+    println!(" [+] Insecure TLS     : {}", args.insecure);
+
+    if let Some(timeout) = args.timeout {
+        println!(" [+] Timeout          : {timeout}");
+    } else {
+        println!(" [+] Timeout          : default");
+    }
 
     // Performance
-    println!("\n:: Performance");
-    println!("  {:<18} {}", "Threads", args.threads);
-    print_optional("Delay", &args.delay);
-    println!("  {:<18} {}", "Max Time", args.maxtime);
-    println!("  {:<18} {}", "Max Results", args.max_results);
+    println!(" [+] Threads          : {}", args.threads);
 
-    // Matchers and filters
-    println!("\n:: Matchers");
-    print_optional("Match Code", &args.match_code);
-    print_optional("Match Size", &args.match_size);
-    print_optional("Match Words", &args.match_words);
-    print_optional("Match Lines", &args.match_lines);
-    print_optional("Match Regex", &args.match_regex);
-    print_optional("Match Time", &args.match_time);
-    println!("  {:<18} {}", "Match Mode", args.mmode);
+    if let Some(rate) = args.rate {
+        println!(" [+] Rate             : {rate}");
+    }
 
-    println!("\n:: Filters");
-    print_optional("Filter Code", &args.filter_code);
-    print_optional("Filter Size", &args.filter_size);
-    print_optional("Filter Words", &args.filter_words);
-    print_optional("Filter Lines", &args.filter_lines);
-    print_optional("Filter Regex", &args.filter_regex);
-    print_optional("Filter Time", &args.filter_time);
-    println!("  {:<18} {}", "Filter Mode", args.fmode);
+    if let Some(delay) = args.delay {
+        println!(" [+] Delay            : {delay}");
+    }
+
+    if args.maxtime > 0 {
+        println!(" [+] Max time         : {}", args.maxtime);
+    }
+
+    if args.max_results > 0 {
+        println!(" [+] Max results      : {}", args.max_results);
+    }
+
+    // Matchers
+    let has_matcher = args.match_code.is_some()
+        || args.match_size.is_some()
+        || args.match_words.is_some()
+        || args.match_lines.is_some()
+        || args.match_regex.is_some()
+        || args.match_time.is_some();
+
+    if has_matcher {
+        println!(" [+] Matcher          : custom");
+
+        if let Some(value) = &args.match_code {
+            println!(" [+] Match status     : {value}");
+        }
+        if let Some(value) = &args.match_size {
+            println!(" [+] Match size       : {value}");
+        }
+        if let Some(value) = &args.match_words {
+            println!(" [+] Match words      : {value}");
+        }
+        if let Some(value) = &args.match_lines {
+            println!(" [+] Match lines      : {value}");
+        }
+        if let Some(value) = &args.match_regex {
+            println!(" [+] Match regex      : {value}");
+        }
+        if let Some(value) = &args.match_time {
+            println!(" [+] Match time       : {value}");
+        }
+    } else {
+        println!(" [+] Matcher          : default");
+    }
+
+    // Filters
+    let has_filter = args.filter_code.is_some()
+        || args.filter_size.is_some()
+        || args.filter_words.is_some()
+        || args.filter_lines.is_some()
+        || args.filter_regex.is_some()
+        || args.filter_time.is_some();
+
+    if has_filter {
+        println!(" [+] Filter           : custom");
+
+        if let Some(value) = &args.filter_code {
+            println!(" [+] Filter status    : {value}");
+        }
+        if let Some(value) = &args.filter_size {
+            println!(" [+] Filter size      : {value}");
+        }
+        if let Some(value) = &args.filter_words {
+            println!(" [+] Filter words     : {value}");
+        }
+        if let Some(value) = &args.filter_lines {
+            println!(" [+] Filter lines     : {value}");
+        }
+        if let Some(value) = &args.filter_regex {
+            println!(" [+] Filter regex     : {value}");
+        }
+        if let Some(value) = &args.filter_time {
+            println!(" [+] Filter time      : {value}");
+        }
+    } else {
+        println!(" [+] Filter           : none");
+    }
+
+    // Recursion
+    println!(" [+] Recursion        : {}", args.recursion);
+
+    if args.recursion {
+        println!(" [+] Recursion depth  : {}", args.recursion_depth);
+        println!(" [+] Recursion strategy: {}", args.recursion_strategy);
+    }
 
     // Output
-    println!("\n:: Output");
-    print_optional("Output File", &args.output);
-    println!("  {:<18} {}", "Output Format", args.output_format);
-    println!("  {:<18} {}", "JSON", args.json);
-    println!("  {:<18} {}", "Verbose", args.verbose);
-    println!("  {:<18} {}", "Silent", args.silent);
-    println!("  {:<18} {}", "Color", args.color);
+    println!(" [+] Output format    : {}", args.output_format);
 
-    // Other settings
-    println!("\n:: Other");
-    print_optional("Encoders", &args.encoders);
-    print_optional("SNI", &args.sni);
-    print_optional("Client Cert", &args.client_cert);
-    print_optional("Client Key", &args.client_key);
-    print_optional("Config File", &args.config);
+    if let Some(output) = &args.output {
+        println!(" [+] Output file      : {output}");
+    }
 
-    println!("  {:<18} {}", "Recursion", args.recursion);
-    println!("  {:<18} {}", "Recursion Depth", args.recursion_depth);
-    println!("  {:<18} {}", "Recursion Strategy", args.recursion_strategy);
-    println!("  {:<18} {}", "Ignore Comments", args.ignore_comments);
+    if args.verbose {
+        println!(" [+] Verbose          : true");
+    }
 
-    println!("\n============================================================");
-    println!(":: Starting Fuzzing");
-    println!("============================================================\n");
+    println!("________________________________________________\n");
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Always display banner
     print_banner();
 
     let raw_args: Vec<OsString> = std::env::args_os().collect();
 
-    // No arguments: display help
     if raw_args.len() <= 1 {
         let mut command = Args::command();
         command.print_help()?;
@@ -155,16 +222,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Parse arguments
     let args = Args::parse_from(normalize_args());
 
-    // Version
     if args.version {
         println!("kickass {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
-    // URL is required
     if args.url.is_none() {
         let mut command = Args::command();
         command.print_help()?;
@@ -172,9 +236,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Display configuration before fuzzing
     print_config(&args);
 
-    // Start fuzzing
     run(args).await
 }
