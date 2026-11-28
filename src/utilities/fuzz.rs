@@ -1,7 +1,9 @@
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use futures::{stream, StreamExt};
+use reqwest::{header::LOCATION, Client, Url};
 use std::{
+    collections::{HashSet, VecDeque},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -20,6 +22,8 @@ use super::{
     output::{self, Finding},
 };
 
+const MAX_COMBINATIONS: usize = 2_000_000;
+
 fn combinations(sources: &[WordSource]) -> Vec<Vec<(String, String)>> {
     if sources.is_empty() {
         return vec![];
@@ -36,61 +40,89 @@ fn combinations(sources: &[WordSource]) -> Vec<Vec<(String, String)>> {
                 new_row.push((src.keyword.clone(), value.clone()));
                 next.push(new_row);
 
-                if next.len() > 2_000_000 {
+                if next.len() >= MAX_COMBINATIONS {
                     break;
                 }
             }
 
-            if next.len() > 2_000_000 {
+            if next.len() >= MAX_COMBINATIONS {
                 break;
             }
         }
 
         rows = next;
+
+        if rows.len() >= MAX_COMBINATIONS {
+            break;
+        }
     }
 
     rows
 }
 
-pub async fn run(args: Args) -> Result<()> {
-    let template = args.url.as_deref().context("-u URL is required")?;
+// 再帰先URLを作成する。
+// default: Locationヘッダーの同一オリジン・末尾スラッシュを確認。
+// greedy: マッチしたURLの配下に /FUZZ を追加。
+fn recursion_target(
+    strategy: &str,
+    requested_url: &str,
+    status: u16,
+    location: Option<&str>,
+    accepted: bool,
+) -> Option<String> {
+    if strategy == "greedy" {
+        if !accepted {
+            return None;
+        }
 
-    if args.recursion {
-        bail!("recursion is not implemented in this initial release");
+        let mut url = Url::parse(requested_url).ok()?;
+        let path = url.path().trim_end_matches('/');
+        url.set_path(&format!("{path}/FUZZ"));
+        url.set_query(None);
+        url.set_fragment(None);
+
+        return Some(url.to_string());
     }
 
-    if args.threads == 0 {
-        bail!("-t must be greater than zero");
+    // default strategy:
+    // 3xxレスポンスで、同じオリジンの末尾スラッシュ付きURLへ
+    // リダイレクトしている場合だけ再帰する。
+    if !(300..400).contains(&status) {
+        return None;
     }
 
-    if !args.mmode.eq_ignore_ascii_case("and") && !args.mmode.eq_ignore_ascii_case("or") {
-        bail!("-mmode must be and or or");
+    let location = location?;
+    let original = Url::parse(requested_url).ok()?;
+    let target = original.join(location).ok()?;
+
+    // 別ホストへの再帰は行わない。
+    if original.origin() != target.origin() {
+        return None;
     }
 
-    if !args.fmode.eq_ignore_ascii_case("and") && !args.fmode.eq_ignore_ascii_case("or") {
-        bail!("-fmode must be and or or");
+    if !target.path().ends_with('/') {
+        return None;
     }
 
-    let sources = input::load_sources(
-        &args.wordlists,
-        args.ignore_comments,
-        args.extensions.as_deref(),
-    )?;
+    let mut target = target;
+    target.set_query(None);
+    target.set_fragment(None);
 
+    Some(format!("{}FUZZ", target))
+}
+
+async fn scan_template(
+    template: String,
+    args: Args,
+    sources: Vec<WordSource>,
+    client: Client,
+    start: Instant,
+    done: Arc<AtomicUsize>,
+    found: Arc<AtomicUsize>,
+    total: &mut usize,
+) -> Result<Vec<String>> {
     let jobs = combinations(&sources);
-
-    if jobs.len() >= 2_000_000 {
-        eprintln!("warning: generated input set reached the 2,000,000 combination safety cap");
-    }
-
-    let client = client::build(&args)?;
-    let total = jobs.len();
-
-    let done = Arc::new(AtomicUsize::new(0));
-    let found = Arc::new(AtomicUsize::new(0));
-
-    let start = Instant::now();
-    let max_time = args.maxtime;
+    *total += jobs.len();
 
     let rate_delay = args
         .rate
@@ -99,25 +131,22 @@ pub async fn run(args: Args) -> Result<()> {
 
     let fixed_delay = args.delay.map(Duration::from_secs_f64);
 
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(args.threads));
-
     let mut tasks = stream::iter(jobs.into_iter().map(|pairs| {
         let client = client.clone();
         let args = args.clone();
-        let template = template.to_string();
-
+        let template = template.clone();
         let done = done.clone();
         let found = found.clone();
-        let semaphore = semaphore.clone();
 
         async move {
-            let _permit = match semaphore.acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => return,
-            };
+            // 全体の実行時間制限
+            if args.maxtime > 0 && start.elapsed() >= Duration::from_secs(args.maxtime) {
+                return None;
+            }
 
-            if max_time > 0 && start.elapsed() >= Duration::from_secs(max_time) {
-                return;
+            // 最大結果数に達していたら新しいリクエストを開始しない
+            if args.max_results > 0 && found.load(Ordering::Relaxed) >= args.max_results {
+                return None;
             }
 
             if let Some(delay) = fixed_delay {
@@ -128,10 +157,8 @@ pub async fn run(args: Args) -> Result<()> {
                 sleep(delay).await;
             }
 
-            // URL内のペイロードを置換
             let url = general::replace_keywords(&template, &pairs);
 
-            // ペイロードとキーワードの対応を保存
             let input = pairs
                 .iter()
                 .map(|(keyword, value)| format!("{keyword}={value}"))
@@ -152,8 +179,9 @@ pub async fn run(args: Args) -> Result<()> {
                     if !args.silent {
                         eprintln!("request build error: {error}");
                     }
+
                     done.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return None;
                 }
             };
 
@@ -165,11 +193,18 @@ pub async fn run(args: Args) -> Result<()> {
                     }
 
                     done.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return None;
                 }
             };
 
             let status = response.status().as_u16();
+
+            // bodyを読み取る前にLocationを保存する
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
 
             let body = if args.ignore_body {
                 String::new()
@@ -188,7 +223,11 @@ pub async fn run(args: Args) -> Result<()> {
                 body: &body,
             };
 
-            if matcher::accepted(&args, &metrics) {
+            let accepted = matcher::accepted(&args, &metrics);
+
+            let mut recurse_candidate = None;
+
+            if accepted {
                 let headers = resolved_headers
                     .iter()
                     .map(|(name, value)| format!("{name}: {value}"))
@@ -241,14 +280,151 @@ pub async fn run(args: Args) -> Result<()> {
                 found.fetch_add(1, Ordering::Relaxed);
             }
 
+            // 再帰対象を決定
+            if args.recursion {
+                recurse_candidate = recursion_target(
+                    &args.recursion_strategy,
+                    &url,
+                    status,
+                    location.as_deref(),
+                    accepted,
+                );
+            }
+
             done.fetch_add(1, Ordering::Relaxed);
+
+            recurse_candidate
         }
     }))
     .buffer_unordered(args.threads.max(1));
 
-    while tasks.next().await.is_some() {
+    let mut candidates = Vec::new();
+
+    while let Some(candidate) = tasks.next().await {
+        if let Some(candidate) = candidate {
+            candidates.push(candidate);
+        }
+
         if args.max_results > 0 && found.load(Ordering::Relaxed) >= args.max_results {
             break;
+        }
+
+        if args.maxtime > 0 && start.elapsed() >= Duration::from_secs(args.maxtime) {
+            break;
+        }
+    }
+
+    Ok(candidates)
+}
+
+pub async fn run(args: Args) -> Result<()> {
+    let template = args.url.as_deref().context("-u URL is required")?;
+
+    if args.threads == 0 {
+        bail!("-t must be greater than zero");
+    }
+
+    if !args.mmode.eq_ignore_ascii_case("and") && !args.mmode.eq_ignore_ascii_case("or") {
+        bail!("-mmode must be and or or");
+    }
+
+    if !args.fmode.eq_ignore_ascii_case("and") && !args.fmode.eq_ignore_ascii_case("or") {
+        bail!("-fmode must be and or or");
+    }
+
+    if args.recursion {
+        if !template.ends_with("FUZZ") {
+            bail!("recursion requires the URL to end with FUZZ");
+        }
+
+        if !args.recursion_strategy.eq_ignore_ascii_case("default")
+            && !args.recursion_strategy.eq_ignore_ascii_case("greedy")
+        {
+            bail!("invalid recursion strategy: use default or greedy");
+        }
+    }
+
+    let sources = input::load_sources(
+        &args.wordlists,
+        args.ignore_comments,
+        args.extensions.as_deref(),
+    )?;
+
+    if args.recursion {
+        if sources.len() != 1 || sources[0].keyword != "FUZZ" {
+            bail!("recursion currently supports only one wordlist using the FUZZ keyword");
+        }
+    }
+
+    let client = client::build(&args)?;
+
+    let done = Arc::new(AtomicUsize::new(0));
+    let found = Arc::new(AtomicUsize::new(0));
+
+    let start = Instant::now();
+
+    // BFS形式の再帰ジョブキュー
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut visited: HashSet<String> = HashSet::new();
+
+    queue.push_back((template.to_string(), 0));
+    visited.insert(template.to_string());
+
+    let mut total = 0usize;
+
+    while let Some((current_template, depth)) = queue.pop_front() {
+        if args.maxtime > 0 && start.elapsed() >= Duration::from_secs(args.maxtime) {
+            break;
+        }
+
+        if args.max_results > 0 && found.load(Ordering::Relaxed) >= args.max_results {
+            break;
+        }
+
+        if !args.silent {
+            if args.recursion {
+                eprintln!("[INFO] Scanning: {} (depth: {})", current_template, depth);
+            }
+        }
+
+        let candidates = scan_template(
+            current_template,
+            args.clone(),
+            sources.clone(),
+            client.clone(),
+            start,
+            done.clone(),
+            found.clone(),
+            &mut total,
+        )
+        .await?;
+
+        if !args.recursion {
+            continue;
+        }
+
+        for candidate in candidates {
+            if visited.contains(&candidate) {
+                continue;
+            }
+
+            let next_depth = depth + 1;
+
+            if args.recursion_depth > 0 && next_depth > args.recursion_depth {
+                if !args.silent {
+                    eprintln!("[WARN] Recursion depth exceeded. Ignoring: {candidate}");
+                }
+
+                continue;
+            }
+
+            visited.insert(candidate.clone());
+
+            if !args.silent {
+                eprintln!("[INFO] Adding a new job to the queue: {candidate}");
+            }
+
+            queue.push_back((candidate, next_depth));
         }
     }
 
