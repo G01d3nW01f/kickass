@@ -1,0 +1,19 @@
+[package]
+name = "kickass"
+version = "0.1.0"
+edition = "2021"
+description = "A lightweight asynchronous HTTP fuzzing tool"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+colored = "2"
+futures = "0.3"
+indicatif = "0.17"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "socks", "json", "gzip", "brotli", "deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "fs"] }
+url = "2"
