@@ -21,20 +21,22 @@ fn print_banner() {
 fn normalize_args() -> Vec<OsString> {
     const MULTI_CHAR_ALIASES: &[&str] = &[
         "-mc", "-fc", "-ms", "-fs", "-mw", "-fw", "-ml", "-fl", "-mr", "-fr", "-mt", "-ft", "-enc",
+        "-ac",
     ];
 
     std::env::args_os()
-        .enumerate()
-        .map(|(index, arg)| {
-            if index > 0 {
-                if let Some(value) = arg.to_str() {
-                    if MULTI_CHAR_ALIASES.contains(&value) {
-                        return OsString::from(format!("-{value}"));
-                    }
-                }
-            }
+        .map(|arg| {
+            let value = arg.to_string_lossy();
 
-            arg
+            if value == "-ac" {
+                OsString::from("--auto-calibration")
+            } else if value == "-enc" {
+                OsString::from("--encoders")
+            } else if MULTI_CHAR_ALIASES.contains(&value.as_ref()) {
+                OsString::from(format!("--{}", &value[1..]))
+            } else {
+                arg
+            }
         })
         .collect()
 }
@@ -87,6 +89,7 @@ fn print_config(args: &Args) {
 
     // HTTP settings
     println!(" [+] Follow redirects : {}", args.redirects);
+    println!(" [+] Calibration      : {}", args.auto_calibration);
 
     if let Some(proxy) = &args.proxy {
         println!(" [+] Proxy            : {proxy}");
